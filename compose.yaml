@@ -1,0 +1,30 @@
+# compose.yaml — run sender and receiver as a matched pair
+#
+# Usage:
+#   docker compose up          (or: podman compose up)
+#   docker compose up sender   (sender only)
+#   docker compose up receiver (receiver only)
+#
+# Both services use the same image and share the host's physical memory
+# bus automatically — no special networking needed.
+
+services:
+  sender:
+    build: .
+    image: covert-channel:latest
+    command: ["./mem_lock_sender"]
+    # stdin_open + tty let you Ctrl-C the sender.
+    stdin_open: true
+    tty: true
+
+  receiver:
+    build: .
+    image: covert-channel:latest
+    # Choose one receiver:
+    command: ["./mem_probe_receiver"]
+    # command: ["./mem_lock_receiver"]
+    stdin_open: true
+    tty: true
+    # Start after sender so the baseline measurement is clean.
+    depends_on:
+      - sender

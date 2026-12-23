@@ -1,0 +1,62 @@
+# pod-experiment.yaml — receiver + sender as two containers in one Pod.
+#
+# Two Pods are defined:
+#   covert-splitlock : receiver + mem_lock_sender    (expect a signal)
+#   covert-aligned   : receiver + mem_aligned_sender (negative control, no signal)
+#
+# Both containers in a Pod always run on the same node, so they share the
+# host's physical memory bus — the condition the covert channel needs.
+#
+# Prereqs (kind + containerd):
+#   docker build -t covert-channel:latest .
+#   kind load docker-image covert-channel:latest
+#   kubectl apply -f k8s/pod-experiment.yaml
+#
+# Watch the receiver's ratio:
+#   kubectl logs -f covert-splitlock -c receiver
+#   kubectl logs -f covert-aligned   -c receiver
+#
+# Clean up:
+#   kubectl delete -f k8s/pod-experiment.yaml
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: covert-splitlock
+  labels: { app: covert-channel, variant: splitlock }
+spec:
+  restartPolicy: Never
+  containers:
+    - name: receiver
+      image: covert-channel:latest
+      imagePullPolicy: Never          # image is loaded into kind, not pulled
+      command: ["./mem_probe_receiver"]
+      stdin: true
+      tty: true
+    - name: sender
+      image: covert-channel:latest
+      imagePullPolicy: Never
+      command: ["./mem_lock_sender"]
+      stdin: true
+      tty: true
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: covert-aligned
+  labels: { app: covert-channel, variant: aligned }
+spec:
+  restartPolicy: Never
+  containers:
+    - name: receiver
+      image: covert-channel:latest
+      imagePullPolicy: Never
+      command: ["./mem_probe_receiver"]
+      stdin: true
+      tty: true
+    - name: sender
+      image: covert-channel:latest
+      imagePullPolicy: Never
+      command: ["./mem_aligned_sender"]   # negative control
+      stdin: true
+      tty: true
