@@ -47,11 +47,13 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CACHELINE   64u
-#define DEFAULT_MB  64u
-#define CHASES      100000u   /* pointer chases per sample */
-#define SAMPLES     20u       /* samples per measurement (keep the min) */
-#define THRESHOLD   1.5       /* latency-rise ratio -> co-resident */
+#define CACHELINE    64u
+#define DEFAULT_MB   64u
+#define CHASES_START 100000u      /* starting batch; auto-calibrated upward */
+#define CHASES_MAX   200000000u   /* calibration cap */
+#define CAL_TARGET   120000000ull /* ns: grow the batch to ~120 ms */
+#define SAMPLES      8u           /* samples per measurement (keep the min) */
+#define THRESHOLD    1.5          /* latency-rise ratio -> co-resident */
 
 static volatile sig_atomic_t g_running = 1;
 static void on_sig(int s) { (void)s; g_running = 0; }
@@ -116,32 +118,53 @@ int main(int argc, char *argv[])
 
     printf("Memory Latency Receiver\n");
     printf("  Buffer     : %zu MiB (%zu cache-line slots, random chase)\n", mb, slots);
-    printf("  Batch      : %u chases x %u samples\n", CHASES, SAMPLES);
     printf("  Threshold  : %.2fx slower -> CO-RESIDENT\n\n", thresh);
 
     /* Baseline — measure with NO sender running. */
     printf("Measuring baseline (make sure the sender is NOT running)...\n");
     volatile void *sink = NULL;
+
+    /* Auto-calibrate the batch size.  A single CHASES_START batch (~ms) can
+     * be shorter than this Pi's clock resolution — some kernels back even
+     * CLOCK_MONOTONIC with a coarse clocksource — so elapsed reads back as
+     * ~0 and every ratio is meaningless noise (the symptom: "0.0 ns/access"
+     * and a CO-RESIDENT verdict with no sender running).  Grow the batch
+     * until one run takes ~CAL_TARGET ns, so it is timed accurately whatever
+     * the clock granularity. */
+    size_t chases = CHASES_START;
+    for (;;) {
+        uint64_t t0 = now_ns();
+        sink = chase(start, chases);
+        uint64_t t1 = now_ns();
+        uint64_t el = t1 - t0;
+        if (el >= CAL_TARGET || chases >= CHASES_MAX) break;
+        uint64_t grow = el ? (CAL_TARGET / el) + 1 : 8;   /* el==0 -> jump 8x */
+        if (grow < 2) grow = 2;
+        chases = (chases > CHASES_MAX / grow) ? CHASES_MAX : chases * grow;
+    }
+
     double samp[SAMPLES];
     for (unsigned s = 0; s < SAMPLES; s++) {
         uint64_t t0 = now_ns();
-        sink = chase(start, CHASES);
+        sink = chase(start, chases);
         uint64_t t1 = now_ns();
-        samp[s] = (double)(t1 - t0) / CHASES;   /* ns per access */
+        samp[s] = (double)(t1 - t0) / (double)chases;   /* ns per access */
     }
     qsort(samp, SAMPLES, sizeof(double), cmp_dbl);
     double baseline = samp[0];                  /* minimum = least-disturbed */
+    if (baseline <= 0.0) baseline = 1e-9;       /* guard against divide-by-zero */
+
+    printf("  Batch      : %zu chases x %u samples (auto-calibrated)\n", chases, SAMPLES);
     printf("  Baseline   : %.1f ns/access\n", baseline);
 
-    /* Sanity check: a random chase over a buffer much larger than cache
-     * MUST hit DRAM, i.e. tens of ns per access.  If it reads as a few ns
-     * or less, either the buffer fits in cache (run with a bigger [MiB]) or
-     * the clock isn't resolving — in which case the ratios below are noise. */
+    /* Sanity check: a random chase over a buffer much larger than cache MUST
+     * hit DRAM, i.e. tens of ns per access.  If it is still a few ns or less
+     * after calibration, the buffer is fitting in cache — run with more MiB. */
     if (baseline < 15.0) {
         printf("\n  !! WARNING: baseline %.1f ns/access is implausibly low for DRAM.\n",
                baseline);
-        printf("     The chase is hitting cache, or the clock is too coarse.\n");
-        printf("     Try a larger buffer, e.g.  ./mem_lat_receiver 128\n");
+        printf("     The chase is hitting cache — run with a larger buffer:\n");
+        printf("     ./mem_lat_receiver 256\n");
     }
     printf("\n");
 
@@ -154,9 +177,9 @@ int main(int argc, char *argv[])
     while (g_running) {
         for (unsigned s = 0; s < SAMPLES; s++) {
             uint64_t t0 = now_ns();
-            sink = chase(start, CHASES);
+            sink = chase(start, chases);
             uint64_t t1 = now_ns();
-            samp[s] = (double)(t1 - t0) / CHASES;
+            samp[s] = (double)(t1 - t0) / (double)chases;
         }
         qsort(samp, SAMPLES, sizeof(double), cmp_dbl);
         double best  = samp[0];                 /* minimum = least-disturbed */
@@ -164,7 +187,6 @@ int main(int argc, char *argv[])
         printf("%-7u %-11.1f %-8.3f %s\n", ++round, best, ratio,
                ratio >= thresh ? "*** CO-RESIDENT ***" : "not co-resident");
         fflush(stdout);
-        usleep(200000);                         /* ~5 rounds/sec, readable */
     }
 
     (void)sink;
