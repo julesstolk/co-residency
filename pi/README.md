@@ -10,7 +10,7 @@ ARM-valid way: **memory-bandwidth contention**.
 | Tool | Role |
 |---|---|
 | `mem_bw_sender.c` | Runs one streaming thread per core (minus one, left for the receiver), each over a buffer larger than the cache — together they saturate the one shared memory controller. A single thread usually can't, which is why it must be multi-threaded. |
-| `mem_lat_receiver.c` | Chases a random pointer cycle through a buffer larger than the cache; every access misses to DRAM. Times accesses with the per-thread CPU clock (`CLOCK_THREAD_CPUTIME_ID`), so only memory-stall time counts and CPU scheduling delay doesn't. Latency rises when the sender hogs bandwidth. |
+| `mem_lat_receiver.c` | Chases a random pointer cycle through a buffer larger than the cache; every access misses to DRAM. Times accesses with `CLOCK_MONOTONIC` (the ARM architected counter — high resolution on the Pi) and reports the **minimum** of many samples per round, which filters out scheduler preemption so a cache-resident busy neighbour doesn't register. Latency rises when the sender hogs bandwidth. |
 
 Both are portable C — timing uses `clock_gettime`, not `rdtsc` — so they build
 on 32-bit Raspbian (armhf), 64-bit Pi OS (aarch64), and x86.

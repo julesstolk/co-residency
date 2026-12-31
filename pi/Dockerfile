@@ -1,20 +1,14 @@
-# ── Stage 1: build ────────────────────────────────────────────────────────────
-# alpine is multi-arch: on the Pi, `docker build` automatically pulls the
-# arm64 (or armv7) variant, so the binaries are native ARM — no emulation.
-FROM alpine:3.20 AS builder
+# The official `gcc` image already contains gcc + make, so there is NO
+# package download at build time — nothing reaches out to the Alpine/Debian
+# package CDNs that the Pi's network keeps timing out on.  It is multi-arch:
+# on the Pi, `docker build` pulls the arm64 (or armv7) variant, so the
+# binaries are native ARM — no emulation.
+FROM gcc:13
 
-RUN apk add --no-cache gcc musl-dev make
-
-WORKDIR /src
+WORKDIR /app
 COPY mem_bw_sender.c mem_lat_receiver.c Makefile ./
 
 RUN make
-
-# ── Stage 2: minimal runtime image ────────────────────────────────────────────
-FROM alpine:3.20
-
-WORKDIR /app
-COPY --from=builder /src/mem_bw_sender /src/mem_lat_receiver ./
 
 # No default ENTRYPOINT — caller names the binary:
 #   docker run --rm covert-pi ./mem_lat_receiver      (start first: baseline)

@@ -17,14 +17,20 @@
  * runs on 32-bit Raspbian (armhf), 64-bit Pi OS (aarch64) and x86 alike —
  * no architecture-specific assembly.
  *
- * Clock choice: CLOCK_THREAD_CPUTIME_ID measures time only while THIS
- * thread is on-core — which includes cycles stalled waiting for memory,
- * but EXCLUDES time the thread is descheduled.  So when the sender steals
- * CPU, that scheduling delay is not counted; only genuine memory-stall
- * time is.  This keeps the negative control honest: a busy-but-cache-
- * resident neighbour slows the CPU but not DRAM, so it must NOT raise this
- * number.  (Wall-clock CLOCK_MONOTONIC would wrongly inflate on any busy
- * neighbour, memory-bound or not.)
+ * Clock choice: CLOCK_MONOTONIC.  On the Pi this is the ARM architected
+ * counter (CNTVCT) — cheap to read and with resolution of tens of ns, so a
+ * batch that really takes several ms is measured accurately.  (An earlier
+ * version used CLOCK_THREAD_CPUTIME_ID to exclude descheduling time, but on
+ * Raspberry Pi kernels that clock is backed by a coarse, jiffy-resolution
+ * timer: a multi-ms batch read back as ~0 ns, so every ratio was just
+ * quantization noise.  CLOCK_MONOTONIC avoids that trap.)
+ *
+ * Rejecting scheduler noise: instead of the mean or median, each round
+ * reports the MINIMUM of many samples.  The minimum is the batch least
+ * disturbed by preemption, so a busy-but-cache-resident neighbour (the
+ * negative control) does NOT lift it — only a true DRAM hog slows every
+ * sample, the minimum included.  That keeps the control honest without
+ * needing the broken thread clock.
  *
  * Build:  gcc -O2 -o mem_lat_receiver mem_lat_receiver.c
  * Usage:  ./mem_lat_receiver [buffer_MiB] [threshold]
@@ -44,7 +50,7 @@
 #define CACHELINE   64u
 #define DEFAULT_MB  64u
 #define CHASES      100000u   /* pointer chases per sample */
-#define SAMPLES     10u       /* samples per measurement */
+#define SAMPLES     20u       /* samples per measurement (keep the min) */
 #define THRESHOLD   1.5       /* latency-rise ratio -> co-resident */
 
 static volatile sig_atomic_t g_running = 1;
@@ -53,7 +59,7 @@ static void on_sig(int s) { (void)s; g_running = 0; }
 static uint64_t now_ns(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
@@ -124,8 +130,20 @@ int main(int argc, char *argv[])
         samp[s] = (double)(t1 - t0) / CHASES;   /* ns per access */
     }
     qsort(samp, SAMPLES, sizeof(double), cmp_dbl);
-    double baseline = samp[SAMPLES / 2];
-    printf("  Baseline   : %.1f ns/access\n\n", baseline);
+    double baseline = samp[0];                  /* minimum = least-disturbed */
+    printf("  Baseline   : %.1f ns/access\n", baseline);
+
+    /* Sanity check: a random chase over a buffer much larger than cache
+     * MUST hit DRAM, i.e. tens of ns per access.  If it reads as a few ns
+     * or less, either the buffer fits in cache (run with a bigger [MiB]) or
+     * the clock isn't resolving — in which case the ratios below are noise. */
+    if (baseline < 15.0) {
+        printf("\n  !! WARNING: baseline %.1f ns/access is implausibly low for DRAM.\n",
+               baseline);
+        printf("     The chase is hitting cache, or the clock is too coarse.\n");
+        printf("     Try a larger buffer, e.g.  ./mem_lat_receiver 128\n");
+    }
+    printf("\n");
 
     printf("Now start mem_bw_sender in another window.\n");
     printf("Watching for slowdown (Ctrl+C to stop)...\n\n");
@@ -141,11 +159,12 @@ int main(int argc, char *argv[])
             samp[s] = (double)(t1 - t0) / CHASES;
         }
         qsort(samp, SAMPLES, sizeof(double), cmp_dbl);
-        double med   = samp[SAMPLES / 2];
-        double ratio = med / baseline;
-        printf("%-7u %-11.1f %-8.3f %s\n", ++round, med, ratio,
+        double best  = samp[0];                 /* minimum = least-disturbed */
+        double ratio = best / baseline;
+        printf("%-7u %-11.1f %-8.3f %s\n", ++round, best, ratio,
                ratio >= thresh ? "*** CO-RESIDENT ***" : "not co-resident");
         fflush(stdout);
+        usleep(200000);                         /* ~5 rounds/sec, readable */
     }
 
     (void)sink;
