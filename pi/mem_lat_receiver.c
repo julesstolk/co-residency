@@ -13,9 +13,18 @@
  * memory controller is saturated and each access takes longer — the ratio
  * rises above the threshold and we declare CO-RESIDENT.
  *
- * Portability: timing uses clock_gettime(CLOCK_MONOTONIC), not rdtsc, so
- * it compiles and runs on 32-bit Raspbian (armhf), 64-bit Pi OS (aarch64)
- * and x86 alike — no architecture-specific assembly.
+ * Portability: timing uses clock_gettime (not rdtsc) so it compiles and
+ * runs on 32-bit Raspbian (armhf), 64-bit Pi OS (aarch64) and x86 alike —
+ * no architecture-specific assembly.
+ *
+ * Clock choice: CLOCK_THREAD_CPUTIME_ID measures time only while THIS
+ * thread is on-core — which includes cycles stalled waiting for memory,
+ * but EXCLUDES time the thread is descheduled.  So when the sender steals
+ * CPU, that scheduling delay is not counted; only genuine memory-stall
+ * time is.  This keeps the negative control honest: a busy-but-cache-
+ * resident neighbour slows the CPU but not DRAM, so it must NOT raise this
+ * number.  (Wall-clock CLOCK_MONOTONIC would wrongly inflate on any busy
+ * neighbour, memory-bound or not.)
  *
  * Build:  gcc -O2 -o mem_lat_receiver mem_lat_receiver.c
  * Usage:  ./mem_lat_receiver [buffer_MiB] [threshold]
@@ -44,7 +53,7 @@ static void on_sig(int s) { (void)s; g_running = 0; }
 static uint64_t now_ns(void)
 {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 

@@ -7,21 +7,27 @@
  *   The x86 tools lock the memory BUS with a split-lock atomic (lock xaddq
  *   across a cache line).  ARM forbids unaligned atomics, so that trick is
  *   impossible.  Instead this sender creates contention the ARM way: it
- *   streams a buffer LARGER than the last-level cache in a tight loop,
+ *   streams buffers LARGER than the last-level cache in a tight loop,
  *   saturating the single shared memory controller.  A co-resident probe
  *   then sees its own DRAM accesses slow down.
  *
- * HOG vs CONTROL (the negative control is the buffer size):
- *   Default (128 MiB) is far larger than any Pi cache, so every pass goes
- *   to DRAM and hammers the memory controller — this is the "hog".
- *   Pass a small size (e.g. 16) and the buffer fits in L1/L2: the loop is
- *   just as CPU-busy but produces almost no DRAM traffic.  That is the
- *   negative control — it isolates "memory-bandwidth contention" from
- *   "merely a busy CPU neighbour".
+ * Multi-threaded: one streaming thread per core (leaving one core for the
+ * receiver).  A SINGLE core usually cannot saturate a Pi's memory
+ * controller, so a one-thread hog produces no detectable signal — this is
+ * why the earlier single-threaded version showed nothing.
  *
- * Build:  gcc -O2 -o mem_bw_sender mem_bw_sender.c
- * Usage:  ./mem_bw_sender [buffer_KiB]      (default 131072 KiB = 128 MiB)
- *         ./mem_bw_sender 16                (16 KiB → negative control)
+ * HOG vs CONTROL (the negative control is the buffer size):
+ *   Default (64 MiB/thread) far exceeds any Pi cache, so every pass goes to
+ *   DRAM and all threads together flood the memory controller — the "hog".
+ *   Pass a small size (e.g. 16) and each thread's buffer fits in its core's
+ *   L1: the threads are just as CPU-busy but produce almost no DRAM
+ *   traffic.  That is the negative control — it isolates "memory-bandwidth
+ *   contention" from "merely busy CPU neighbours".
+ *
+ * Build:  gcc -O2 -pthread -o mem_bw_sender mem_bw_sender.c
+ * Usage:  ./mem_bw_sender [buffer_KiB_per_thread] [n_threads]
+ *         ./mem_bw_sender                 (default: 64 MiB/thread, ncpu-1 threads → HOG)
+ *         ./mem_bw_sender 16              (16 KiB/thread → negative CONTROL)
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -31,11 +37,34 @@
 #include <stdint.h>
 #include <signal.h>
 #include <unistd.h>
+#include <time.h>
+#include <pthread.h>
 
-#define DEFAULT_KB 131072u   /* 128 MiB — larger than any Pi cache */
+#define DEFAULT_KB 65536u   /* 64 MiB per thread — far larger than any Pi cache */
 
 static volatile sig_atomic_t g_running = 1;
 static void on_sig(int s) { (void)s; g_running = 0; }
+
+static size_t g_words;   /* uint64 words per per-thread buffer */
+
+static void *worker(void *arg)
+{
+    (void)arg;
+    size_t n = g_words;
+    /* volatile so the compiler cannot optimise the streaming loop away. */
+    volatile uint64_t *buf = malloc(n * sizeof(uint64_t));
+    if (!buf) { perror("malloc"); return NULL; }
+    for (size_t i = 0; i < n; i++) buf[i] = i;
+
+    while (g_running) {
+        /* Sequential read-modify-write over the whole buffer; the
+         * prefetcher keeps the bus full, so a large buffer maxes out
+         * this thread's share of memory bandwidth. */
+        for (size_t i = 0; i < n; i++) buf[i] += 3;
+    }
+    free((void *)buf);
+    return NULL;
+}
 
 int main(int argc, char *argv[])
 {
@@ -43,38 +72,47 @@ int main(int argc, char *argv[])
     if (kb == 0) kb = DEFAULT_KB;
 
     size_t bytes = kb * 1024u;
-    size_t n     = bytes / sizeof(uint64_t);
-    if (n == 0) n = 1;
+    g_words = bytes / sizeof(uint64_t);
+    if (g_words == 0) g_words = 1;
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    long nthreads = (ncpu > 1) ? ncpu - 1 : 1;   /* leave a core for the receiver */
+    if (argc > 2) { long t = atol(argv[2]); if (t > 0) nthreads = t; }
 
     signal(SIGINT,  on_sig);
     signal(SIGTERM, on_sig);
 
-    /* volatile so the compiler cannot optimise the streaming loop away. */
-    volatile uint64_t *buf = malloc(n * sizeof(uint64_t));
-    if (!buf) { perror("malloc"); return 1; }
-    for (size_t i = 0; i < n; i++) buf[i] = i;
-
-    int is_hog = bytes > (8u << 20);   /* > 8 MiB: certainly exceeds Pi cache */
+    int is_hog = bytes > (8u << 20);   /* per-thread > 8 MiB certainly exceeds cache */
     printf("Memory Bandwidth Sender\n");
-    printf("  Buffer : %zu KiB (%s)\n", kb,
+    printf("  Threads    : %ld (of %ld cores)\n", nthreads, ncpu);
+    printf("  Per-thread : %zu KiB (%s)\n", kb,
            is_hog ? "exceeds cache -> streams DRAM (HOG)"
                   : "fits in cache -> ~no DRAM traffic (CONTROL)");
     printf("  Press Ctrl+C to stop.\n\n");
 
-    uint64_t passes = 0;
-    while (g_running) {
-        /* Sequential read-modify-write over the whole buffer: the
-         * prefetcher keeps the bus full, so a large buffer maxes out
-         * memory bandwidth. */
-        for (size_t i = 0; i < n; i++) buf[i] += 3;
-        passes++;
-        if (passes % 64 == 0) {
-            printf("\r  %llu passes streamed  ", (unsigned long long)passes);
-            fflush(stdout);
+    pthread_t *tid = malloc((size_t)nthreads * sizeof(pthread_t));
+    if (!tid) { perror("malloc"); return 1; }
+    for (long i = 0; i < nthreads; i++) {
+        if (pthread_create(&tid[i], NULL, worker, NULL) != 0) {
+            perror("pthread_create");
+            g_running = 0;
+            nthreads = i;
+            break;
         }
     }
 
-    printf("\nStopped after %llu passes.\n", (unsigned long long)passes);
-    free((void *)buf);
+    /* Heartbeat so you can see it's alive. */
+    unsigned secs = 0;
+    while (g_running) {
+        struct timespec ts = { 1, 0 };
+        nanosleep(&ts, NULL);
+        printf("\r  streaming on %ld threads... %us  ", nthreads, ++secs);
+        fflush(stdout);
+    }
+
+    for (long i = 0; i < nthreads; i++) pthread_join(tid[i], NULL);
+    free(tid);
+    printf("\nStopped after %us.\n", secs);
     return 0;
 }

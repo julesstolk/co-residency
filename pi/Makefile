@@ -12,7 +12,7 @@ TARGETS = mem_bw_sender mem_lat_receiver
 all: $(TARGETS)
 
 mem_bw_sender: mem_bw_sender.c
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -pthread -o $@ $<
 
 mem_lat_receiver: mem_lat_receiver.c
 	$(CC) $(CFLAGS) -o $@ $<
