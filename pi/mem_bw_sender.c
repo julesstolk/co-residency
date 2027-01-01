@@ -77,7 +77,13 @@ int main(int argc, char *argv[])
 
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) ncpu = 1;
-    long nthreads = (ncpu > 1) ? ncpu - 1 : 1;   /* leave a core for the receiver */
+    /* Pi 5 has far more memory bandwidth than the Pi 4 this was first tuned
+     * on, so a 3-thread hog (ncpu-1) often fails to saturate the controller
+     * and the probe sees no slowdown.  Default to ALL cores: the receiver is
+     * latency-bound (mostly stalled on DRAM), so it still issues accesses
+     * even when it shares a core with a hog thread, and each access still
+     * sees the inflated latency.  Override with arg 2 (e.g. "... 65536 3"). */
+    long nthreads = ncpu;   /* all cores — max bandwidth pressure */
     if (argc > 2) { long t = atol(argv[2]); if (t > 0) nthreads = t; }
 
     signal(SIGINT,  on_sig);

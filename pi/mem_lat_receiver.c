@@ -34,7 +34,7 @@
  *
  * Build:  gcc -O2 -o mem_lat_receiver mem_lat_receiver.c
  * Usage:  ./mem_lat_receiver [buffer_MiB] [threshold]
- *         defaults: 64 MiB, 1.5x
+ *         defaults: 64 MiB, 1.2x
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -53,7 +53,15 @@
 #define CHASES_MAX   200000000u   /* calibration cap */
 #define CAL_TARGET   120000000ull /* ns: grow the batch to ~120 ms */
 #define SAMPLES      8u           /* samples per measurement (keep the min) */
-#define THRESHOLD    1.5          /* latency-rise ratio -> co-resident */
+#define THRESHOLD    1.2          /* latency-rise ratio -> co-resident.
+                                   * A latency-bound chase under a bandwidth
+                                   * hog rises only ~1.2-1.4x on a Pi (not the
+                                   * 1.5x a Pi 4 split-lock would give), and on
+                                   * a high-bandwidth Pi 5 the rise is at the
+                                   * low end — so 1.2 by default.  The 16 KiB
+                                   * control stays ~1.0x, so this still
+                                   * separates hog from control.  Verify on
+                                   * your board and pass arg 2 to override. */
 
 static volatile sig_atomic_t g_running = 1;
 static void on_sig(int s) { (void)s; g_running = 0; }
@@ -75,7 +83,12 @@ static int cmp_dbl(const void *a, const void *b)
  * compiler cannot discard the loop. */
 static void *chase(void *p, size_t n)
 {
-    while (n--) p = *(void **)p;
+    /* Read through a VOLATILE pointer so each load is an observable access the
+     * compiler must emit.  Without this, -O2 proves the chased loads are
+     * unused (even though the result is stored to a volatile sink) and deletes
+     * the whole loop -> every batch times an empty loop -> "0.0 ns/access",
+     * ratio frozen at 1.000, and NO sender is ever detected. */
+    while (n--) p = *(void * volatile *)p;
     return p;
 }
 
